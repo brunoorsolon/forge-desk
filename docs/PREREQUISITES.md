@@ -290,7 +290,7 @@ Rules 1 and 2 are ignored by `body: strict`, so an issue template that keeps onl
 
 ### Hand the format to your agents
 
-The same rules are packaged as a skill for coding agents: [`skills/forge-desk-issues/SKILL.md`](../skills/forge-desk-issues/SKILL.md). Copy the `skills/forge-desk-issues/` folder into the skill directory your agent reads. Two copy targets cover Claude Code, Codex and Pi: Claude Code reads `~/.claude/skills/` or `.claude/skills/`, and Codex and Pi both read `~/.agents/skills/` or `.agents/skills/` (paths checked against each agent's documentation on 2026-10-03). Once copied, the agent can write the relation-line format on its own, so its issue bodies parse in both `body: true` and `body: strict`.
+The same rules are packaged as a skill for coding agents: [`skills/declare-issue-relationships/SKILL.md`](../skills/declare-issue-relationships/SKILL.md). Copy the `skills/declare-issue-relationships/` folder into the skill directory your agent reads. Two copy targets cover Claude Code, Codex and Pi: Claude Code reads `~/.claude/skills/` or `.claude/skills/`, and Codex and Pi both read `~/.agents/skills/` or `.agents/skills/` (paths checked against each agent's documentation on 2026-10-03). Once copied, the agent can write the relation-line format on its own, so its issue bodies parse in both `body: true` and `body: strict`.
 
 ## 5. Cross-repository and external issues
 
