@@ -1,19 +1,20 @@
 ---
-name: forge-desk-issues
-description: Use when writing or editing an issue in a repository Forge Desk plans, especially when adding blockers or a parent, so the relations parse in every dependencies.body mode.
+name: declare-issue-relationships
+description: Use when creating or editing issues. Declare blockers and parent relationships as explicit, consistent lines in the issue body.
 ---
 
-# Writing issues Forge Desk plans
+# Declaring issue relationships
 
-Write each relation on its own relation line. Relation lines are read in every `dependencies.body` mode; no other line form is read in every mode.
+Write each relationship on its own line in the issue body.
 
-- Declare blockers on the blocked issue: `Blocked by: [#12, owner/repo#4]`. Text after the `]` is a note for humans.
-- Declare the hierarchy on the child: `Parent: [#71]`. A parent never blocks anything.
-- Write relations in the issue body, never in a comment.
-- Inside the brackets, use only `#N` (same repository), `owner/repo#N`, or an issue URL on the tracker's own host.
-- Under a heading named `Dependencies`, `Blocked by`, `Depends on`, `Requires` or `Blocks`, write only relation lines. The default mode reads any other bullet there that mentions an issue as a relation.
+- **Blockers:** Declare dependencies on the blocked issue: `Blocked by: [#12, owner/repo#4]`.
+- **Parent:** Declare hierarchy on the child issue: `Parent: [#71]`. A parent relationship does not imply a blocker.
+- **References:** Inside the brackets, use `#N` for the same repository, `owner/repo#N`, or an issue URL on the tracker’s own host.
+- **Notes:** Put any explanation after the closing `]`.
+- **Location:** Keep relationships in the issue body, not comments, so they remain easy to find and maintain.
+- **Sections:** Reserve headings such as `Dependencies`, `Blocked by`, `Depends on`, `Requires`, and `Blocks` for relationship lines. Put other context and unrelated issue links elsewhere.
 
-One complete example:
+## Example
 
 ```md
 ## What
@@ -23,5 +24,5 @@ Add the export command.
 ## Relations
 
 - Parent: [#71] the spec this belongs to
-- Blocked by: [#12, owner/repo#4] both land first
+- Blocked by: [#12, owner/repo#4] both must land first
 ```
