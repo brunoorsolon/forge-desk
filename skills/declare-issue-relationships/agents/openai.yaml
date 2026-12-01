@@ -1,0 +1,3 @@
+interface:
+  display_name: "Declaring issue relationships"
+  short_description: "Use when creating or editing issues. Declare blockers and parent relationships as explicit, consistent lines in the issue body."
