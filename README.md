@@ -226,7 +226,7 @@ The app can only show what your issues declare. In short:
 
 The full explanation, the accepted and rejected syntax, token permissions, API usage and a verification checklist are in **[docs/PREREQUISITES.md](docs/PREREQUISITES.md)**. Verify your setup at any time with `docker compose run --rm forge-desk check` (or `node dist/cli/index.js check` from a source checkout).
 
-Agents that write your issues can be given the same rules: copy the [`skills/forge-desk-issues/`](skills/forge-desk-issues/SKILL.md) folder into the skill directory your agent reads. Claude Code reads `~/.claude/skills/` or `.claude/skills/`; Codex and Pi both read `~/.agents/skills/` or `.agents/skills/`. The skill teaches only the relation-line format that every `dependencies.body` mode reads.
+Agents that write your issues can be given the same rules: copy the [`skills/declare-issue-relationships/`](skills/declare-issue-relationships/SKILL.md) folder into the skill directory your agent reads. Claude Code reads `~/.claude/skills/` or `.claude/skills/`; Codex and Pi both read `~/.agents/skills/` or `.agents/skills/`. The skill teaches a general format for blockers and parent relationships, which Forge Desk also reads with `dependencies.body: true` or `strict`.
 
 ## Documentation
 
