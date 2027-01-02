@@ -43,6 +43,7 @@ describe('parseConfig defaults', () => {
       port: 8080,
       publicOrigin: null,
       basicAuth: null,
+      oidc: null,
     });
     expect(cfg.cache).toEqual({ ttlSeconds: 300 });
     expect(cfg.ui).toEqual({ refreshMinutes: 5 });
@@ -384,6 +385,144 @@ describe('basicAuth', () => {
   });
 });
 
+describe('oidc', () => {
+  const withServer = (serverLines: string) =>
+    MIN.replace('sources:', `server:\n${serverLines}\nsources:`);
+
+  const baseOidcYaml = [
+    '  basicAuth:',
+    '    username: admin',
+    '    passwordEnv: PW',
+    '  publicOrigin: https://desk.example.com',
+    '  oidc:',
+    '    issuer: https://auth.example.com/application/o/forge-desk/',
+    '    clientId: forge-desk',
+    '    clientSecretEnv: OIDC_SECRET',
+    '    allowedEmails: [Operator@Example.com, operator@example.com]',
+  ].join('\n');
+
+  it('resolves YAML config with derived redirectUri, default scopes, and secretEnv', () => {
+    const cfg = parseConfig(withServer(baseOidcYaml), { PW: 'pw', OIDC_SECRET: 'sec' });
+    expect(cfg.server.oidc).toEqual({
+      issuer: 'https://auth.example.com/application/o/forge-desk/',
+      clientId: 'forge-desk',
+      clientSecret: 'sec',
+      redirectUri: 'https://desk.example.com/auth/oidc/callback',
+      allowedEmails: ['operator@example.com'],
+      allowedSubjects: [],
+      scopes: ['openid', 'profile', 'email'],
+    });
+  });
+
+  it('supports FD_OIDC_* overrides in env-only and over YAML', () => {
+    const cfg = parseConfig(MIN, {
+      FD_BASIC_AUTH: 'admin:pw',
+      FD_OIDC_ISSUER: 'https://idp.example.com',
+      FD_OIDC_CLIENT_ID: 'fd',
+      FD_OIDC_CLIENT_SECRET: 'env-secret',
+      FD_OIDC_REDIRECT_URI: 'https://fd.example.com/auth/oidc/callback',
+      FD_OIDC_ALLOWED_EMAILS: 'Alice@Example.com, bob@example.com',
+      FD_OIDC_ALLOWED_SUBJECTS: 'sub-1, sub-2, sub-1',
+      FD_OIDC_SCOPES: 'openid email groups',
+    });
+    expect(cfg.server.oidc).toEqual({
+      issuer: 'https://idp.example.com',
+      clientId: 'fd',
+      clientSecret: 'env-secret',
+      redirectUri: 'https://fd.example.com/auth/oidc/callback',
+      allowedEmails: ['alice@example.com', 'bob@example.com'],
+      allowedSubjects: ['sub-1', 'sub-2'],
+      scopes: ['openid', 'email', 'groups'],
+    });
+
+    const overridden = parseConfig(withServer(`${baseOidcYaml}\n    clientSecret: inline`), {
+      PW: 'pw',
+      OIDC_SECRET: 'from-env-var',
+      FD_OIDC_CLIENT_SECRET: 'direct-override',
+      FD_OIDC_ISSUER: 'http://127.0.0.1:9000',
+      FD_OIDC_REDIRECT_URI: 'http://localhost:8080/auth/oidc/callback',
+    });
+    expect(overridden.server.oidc?.clientSecret).toBe('direct-override');
+    expect(overridden.server.oidc?.issuer).toBe('http://127.0.0.1:9000');
+    expect(overridden.server.oidc?.redirectUri).toBe('http://localhost:8080/auth/oidc/callback');
+
+    const secretEnvWins = parseConfig(withServer(`${baseOidcYaml}\n    clientSecret: inline`), {
+      PW: 'pw',
+      OIDC_SECRET: 'from-env-var',
+    });
+    expect(secretEnvWins.server.oidc?.clientSecret).toBe('from-env-var');
+  });
+
+  it('rejects server.oidc without server.basicAuth / FD_BASIC_AUTH', () => {
+    const err = errorOf(() =>
+      parseConfig(MIN, {
+        FD_OIDC_ISSUER: 'https://idp.example.com',
+        FD_OIDC_CLIENT_ID: 'fd',
+        FD_OIDC_CLIENT_SECRET: 'sec',
+        FD_OIDC_REDIRECT_URI: 'https://fd.example.com/auth/oidc/callback',
+        FD_OIDC_ALLOWED_SUBJECTS: 'sub-1',
+      }),
+    );
+    expect(err.message).toContain('server.oidc');
+    expect(err.message).toContain('server.basicAuth');
+  });
+
+  it('rejects missing fields, empty allow-list, missing redirectUri/publicOrigin, and invalid URLs', () => {
+    const missingAll = errorOf(() =>
+      parseConfig(withServer('  basicAuth:\n    username: a\n    password: p\n  oidc: {}'), {}),
+    );
+    expect(missingAll.message).toContain('server.oidc.issuer');
+    expect(missingAll.message).toContain('server.oidc.clientId');
+    expect(missingAll.message).toContain('clientSecret');
+    expect(missingAll.message).toContain('redirectUri');
+    expect(missingAll.message).toContain('allowedEmails or allowedSubjects');
+
+    const blankSecret = errorOf(() =>
+      parseConfig(withServer(`${baseOidcYaml}\n    clientSecret: "   "`), { PW: 'pw' }),
+    );
+    expect(blankSecret.message).toContain('OIDC_SECRET');
+
+    const controlCharSecret = errorOf(() =>
+      parseConfig(withServer(baseOidcYaml), { PW: 'pw', OIDC_SECRET: 'bad\nsecret' }),
+    );
+    expect(controlCharSecret.message).toContain('OIDC_SECRET');
+
+    const httpRemote = errorOf(() =>
+      parseConfig(MIN, {
+        FD_BASIC_AUTH: 'a:p',
+        FD_OIDC_ISSUER: 'http://auth.example.com',
+        FD_OIDC_CLIENT_ID: 'fd',
+        FD_OIDC_CLIENT_SECRET: 'sec',
+        FD_OIDC_REDIRECT_URI: 'http://desk.example.com/auth/oidc/callback',
+        FD_OIDC_ALLOWED_EMAILS: 'a@b.test',
+      }),
+    );
+    expect(httpRemote.message).toContain('FD_OIDC_ISSUER');
+    expect(httpRemote.message).toContain('FD_OIDC_REDIRECT_URI');
+
+    const badQuery = errorOf(() =>
+      parseConfig(MIN, {
+        FD_BASIC_AUTH: 'a:p',
+        FD_OIDC_ISSUER: 'https://auth.example.com?x=1',
+        FD_OIDC_CLIENT_ID: 'fd',
+        FD_OIDC_CLIENT_SECRET: 'sec',
+        FD_OIDC_REDIRECT_URI: 'https://desk.example.com/wrong',
+        FD_OIDC_ALLOWED_EMAILS: 'not-an-email',
+        FD_OIDC_SCOPES: 'profile email',
+      }),
+    );
+    expect(badQuery.message).toContain('query or fragment');
+    expect(badQuery.message).toContain('/auth/oidc/callback');
+    expect(badQuery.message).toContain('invalid email');
+    expect(badQuery.message).toContain('must include "openid"');
+
+    const badKey = errorOf(() =>
+      parseConfig(withServer(`${baseOidcYaml}\n    extra: true`), { PW: 'pw', OIDC_SECRET: 'sec' }),
+    );
+    expect(badKey.message).toContain('extra');
+  });
+});
+
 describe('webhooks', () => {
   const hooks = (lines: string) => MIN.replace('sources:', `webhooks:\n${lines}\nsources:`);
 
@@ -664,6 +803,7 @@ views:
         port: 8080,
         publicOrigin: null,
         basicAuth: null,
+        oidc: null,
       });
     });
 
