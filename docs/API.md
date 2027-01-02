@@ -402,7 +402,7 @@ release routes have the additional statuses and structured codes documented in t
 
 ## Authentication
 
-When `server.basicAuth` (or `FD_BASIC_AUTH`) is configured, **every** path except `/healthz`, `/login` and `/logout` requires a session cookie from the login page or an HTTP basic-auth header with the same credentials, including the web UI and the exports. The only other exception is the pair of `POST /api/webhooks/*` endpoints (when enabled), which require a valid signature instead. Use it over TLS (see [DEPLOYMENT.md](DEPLOYMENT.md#login)).
+When `server.basicAuth` (or `FD_BASIC_AUTH`) is configured, **every** path except `/healthz`, `/login` and `/logout` requires a session cookie from the login page or an HTTP basic-auth header with the same credentials, including the web UI and the exports. When `server.oidc` is also enabled, `GET /auth/oidc/login` and `GET /auth/oidc/callback` are exempt so the OIDC sign-in flow can run. The only other exception is the pair of `POST /api/webhooks/*` endpoints (when enabled), which require a valid signature instead. Use it over TLS (see [DEPLOYMENT.md](DEPLOYMENT.md#login)).
 
 Scripts send basic auth preemptively; there is no `WWW-Authenticate` challenge, because it would make browsers show their own dialog instead of the login page:
 

@@ -10,6 +10,8 @@ import {
   enabledReleasesSchema,
   releaseDefaultsSchema,
   absolutePathSchema,
+  oidcIssuerProblem,
+  oidcRedirectUriProblem,
   publicOriginSchema,
   rawConfigSchema,
   type AppConfig,
@@ -17,6 +19,7 @@ import {
   type RawSource,
   type RawView,
   type RawPlanningPolicy,
+  type ResolvedOidc,
   type ResolvedPlanningPolicy,
   type ReleaseTokenSelector,
   type ReleaseDefaults,
@@ -31,6 +34,7 @@ export type {
   AppConfig,
   KeywordConfig,
   ReleaseTokenSelector,
+  ResolvedOidc,
   ResolvedReleaseRepository,
   ResolvedReleases,
   ResolvedSource,
@@ -372,6 +376,169 @@ function resolveBasicAuth(
   return { username: raw.username, password };
 }
 
+const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
+
+function parseOidcEnvList(envRaw: string, splitter: RegExp): string[] {
+  return envRaw
+    .split(splitter)
+    .map((item) => item.trim())
+    .filter((item) => item !== '');
+}
+
+function resolveOidc(
+  raw: NonNullable<RawConfig['server']>['oidc'],
+  env: Env,
+  publicOrigin: string | null,
+  hasLogin: boolean,
+): ResolvedOidc | null {
+  const issuerEnv = envValue(env, 'FD_OIDC_ISSUER');
+  const clientIdEnv = envValue(env, 'FD_OIDC_CLIENT_ID');
+  const clientSecretOverride = envValue(env, 'FD_OIDC_CLIENT_SECRET');
+  const redirectUriEnv = envValue(env, 'FD_OIDC_REDIRECT_URI');
+  const allowedEmailsEnv = envValue(env, 'FD_OIDC_ALLOWED_EMAILS');
+  const allowedSubjectsEnv = envValue(env, 'FD_OIDC_ALLOWED_SUBJECTS');
+  const scopesEnv = envValue(env, 'FD_OIDC_SCOPES');
+
+  const enabled =
+    raw !== undefined ||
+    issuerEnv !== undefined ||
+    clientIdEnv !== undefined ||
+    clientSecretOverride !== undefined ||
+    redirectUriEnv !== undefined ||
+    allowedEmailsEnv !== undefined ||
+    allowedSubjectsEnv !== undefined ||
+    scopesEnv !== undefined;
+  if (!enabled) return null;
+
+  const errors: string[] = [];
+  if (!hasLogin) {
+    errors.push(
+      'server.oidc: the application login (server.basicAuth or FD_BASIC_AUTH) is required when OIDC is enabled',
+    );
+  }
+
+  const issuerName = issuerEnv !== undefined ? 'FD_OIDC_ISSUER' : 'server.oidc.issuer';
+  const issuer = issuerEnv ?? raw?.issuer?.trim();
+  if (issuer === undefined || issuer === '') {
+    errors.push(`${issuerName}: issuer is required`);
+  } else {
+    const problem = oidcIssuerProblem(issuer);
+    if (problem !== null) errors.push(`${issuerName}: ${problem}`);
+  }
+
+  const clientIdName = clientIdEnv !== undefined ? 'FD_OIDC_CLIENT_ID' : 'server.oidc.clientId';
+  const clientId = clientIdEnv ?? raw?.clientId?.trim();
+  if (clientId === undefined || clientId === '') {
+    errors.push(`${clientIdName}: clientId is required`);
+  } else if (/[\x00-\x1f\x7f]/.test(clientId)) {
+    errors.push(`${clientIdName}: must not contain control characters`);
+  }
+
+  const fromSecretEnv =
+    raw?.clientSecretEnv !== undefined ? envValue(env, raw.clientSecretEnv) : undefined;
+  const inlineSecret =
+    raw?.clientSecret !== undefined && raw.clientSecret.trim() !== ''
+      ? raw.clientSecret
+      : undefined;
+  const clientSecret = clientSecretOverride ?? fromSecretEnv ?? inlineSecret;
+  const clientSecretSource =
+    clientSecretOverride !== undefined
+      ? 'FD_OIDC_CLIENT_SECRET'
+      : fromSecretEnv !== undefined
+        ? raw!.clientSecretEnv!
+        : 'server.oidc.clientSecret';
+  if (clientSecret === undefined || clientSecret === '') {
+    const hint =
+      raw?.clientSecretEnv !== undefined
+        ? `environment variable ${raw.clientSecretEnv} is not set and no clientSecret is given`
+        : 'a clientSecret, clientSecretEnv, or FD_OIDC_CLIENT_SECRET is required';
+    errors.push(`server.oidc: ${hint}`);
+  } else if (/[\x00-\x1f\x7f]/.test(clientSecret)) {
+    errors.push(`${clientSecretSource}: must not contain control characters`);
+  }
+
+  const redirectName =
+    redirectUriEnv !== undefined ? 'FD_OIDC_REDIRECT_URI' : 'server.oidc.redirectUri';
+  const explicitRedirect = redirectUriEnv ?? raw?.redirectUri?.trim();
+  const redirectUri =
+    explicitRedirect !== undefined && explicitRedirect !== ''
+      ? explicitRedirect
+      : publicOrigin !== null
+        ? `${publicOrigin}/auth/oidc/callback`
+        : undefined;
+  if (redirectUri === undefined) {
+    errors.push(
+      'server.oidc.redirectUri: set redirectUri/FD_OIDC_REDIRECT_URI or server.publicOrigin/FD_PUBLIC_ORIGIN',
+    );
+  } else {
+    const problem = oidcRedirectUriProblem(redirectUri);
+    if (problem !== null) errors.push(`${redirectName}: ${problem}`);
+  }
+
+  const emailName =
+    allowedEmailsEnv !== undefined ? 'FD_OIDC_ALLOWED_EMAILS' : 'server.oidc.allowedEmails';
+  const emailItems =
+    allowedEmailsEnv !== undefined
+      ? parseOidcEnvList(allowedEmailsEnv, /,/)
+      : (raw?.allowedEmails ?? []);
+  const allowedEmails = [...new Set(emailItems.map((e) => e.toLowerCase()))];
+  for (const email of allowedEmails) {
+    if (email === '' || /[\s\x00-\x1f\x7f]/.test(email) || !email.includes('@')) {
+      errors.push(`${emailName}: invalid email "${email}"`);
+    }
+  }
+
+  const subjectName =
+    allowedSubjectsEnv !== undefined ? 'FD_OIDC_ALLOWED_SUBJECTS' : 'server.oidc.allowedSubjects';
+  const subjectItems =
+    allowedSubjectsEnv !== undefined
+      ? parseOidcEnvList(allowedSubjectsEnv, /,/)
+      : (raw?.allowedSubjects ?? []);
+  const allowedSubjects = [...new Set(subjectItems)];
+  for (const sub of allowedSubjects) {
+    if (sub === '') {
+      errors.push(`${subjectName}: subject must not be empty`);
+    } else if (/[\x00-\x1f\x7f]/.test(sub)) {
+      errors.push(`${subjectName}: subject must not contain control characters`);
+    }
+  }
+
+  if (allowedEmails.length === 0 && allowedSubjects.length === 0) {
+    errors.push('server.oidc: at least one of allowedEmails or allowedSubjects is required');
+  }
+
+  const scopesName = scopesEnv !== undefined ? 'FD_OIDC_SCOPES' : 'server.oidc.scopes';
+  const hasScopesInput = scopesEnv !== undefined || raw?.scopes !== undefined;
+  const scopeItems = hasScopesInput
+    ? scopesEnv !== undefined
+      ? parseOidcEnvList(scopesEnv, /[\s,]+/)
+      : (raw?.scopes ?? [])
+    : DEFAULT_OIDC_SCOPES;
+  const scopes = [...new Set(scopeItems)];
+  if (scopes.some((s) => s === '' || /[\s\x00-\x1f\x7f]/.test(s))) {
+    errors.push(
+      `${scopesName}: scopes must not contain empty values, whitespace, or control characters`,
+    );
+  }
+  if (!scopes.includes('openid')) {
+    errors.push(`${scopesName}: must include "openid"`);
+  }
+
+  if (errors.length > 0) {
+    throw new ConfigError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
+  }
+
+  return {
+    issuer: issuer!,
+    clientId: clientId!,
+    clientSecret: clientSecret!,
+    redirectUri: redirectUri!,
+    allowedEmails,
+    allowedSubjects,
+    scopes,
+  };
+}
+
 function resolveWebhooks(
   raw: RawConfig['webhooks'],
   env: Env,
@@ -618,6 +785,7 @@ function resolveConfig(input: unknown, env: Env, baseDir: string): AppConfig {
       ? parseIntEnv('FD_SWEEP_HOURS', sweepEnv, 0, 168)
       : (raw.refresh?.sweepHours ?? 0);
   const basicAuth = resolveBasicAuth(raw.server?.basicAuth, env);
+  const oidc = resolveOidc(raw.server?.oidc, env, publicOrigin, basicAuth !== null);
   if (dir !== null && basicAuth === null) {
     warnings.push(
       'preferences.dir: application login is not configured; preferences are unavailable',
@@ -629,7 +797,7 @@ function resolveConfig(input: unknown, env: Env, baseDir: string): AppConfig {
   const releases = resolveReleases(raw.releases, raw.sources, kindById, basicAuth !== null);
 
   return {
-    server: { host, port, publicOrigin, basicAuth },
+    server: { host, port, publicOrigin, basicAuth, oidc },
     refresh: {
       sweepHours,
       requestsPerMinute: raw.refresh?.requestsPerMinute ?? 60,

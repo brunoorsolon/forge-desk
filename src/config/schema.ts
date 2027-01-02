@@ -69,12 +69,24 @@ export type ResolvedReleases =
       repositories: ResolvedReleaseRepository[];
     };
 
+/** Opt-in native OIDC SSO configuration, resolved alongside the required application login. */
+export interface ResolvedOidc {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+  allowedEmails: string[];
+  allowedSubjects: string[];
+  scopes: string[];
+}
+
 export interface AppConfig {
   server: {
     host: string;
     port: number;
     publicOrigin: string | null;
     basicAuth: { username: string; password: string } | null;
+    oidc: ResolvedOidc | null;
   };
   cache: { ttlSeconds: number };
   /** Admission pace and opt-in sweeps for project browsing (not named views). */
@@ -170,6 +182,49 @@ export function isLoopbackHost(hostname: string): boolean {
 export const publicOriginSchema = z.string().refine((s) => publicOriginProblem(s) === null, {
   error: (iss) => `invalid publicOrigin: ${publicOriginProblem(iss.input as string)}`,
 });
+
+export function oidcIssuerProblem(s: string): string | null {
+  if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
+  if (/[?#]/.test(s)) return 'must not contain a query or fragment';
+  if (s.includes('\\')) return 'must not contain backslashes';
+  if (!/^https?:\/\/[^/\\]/i.test(s))
+    return 'must start with http:// or https:// followed by a host';
+  let url: URL;
+  try {
+    url = new URL(s);
+  } catch {
+    return 'must be an http(s) URL';
+  }
+  if (url.hostname === '') return 'must name a host';
+  if (url.username !== '' || url.password !== '') return 'must not contain credentials';
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+    return 'plain http is allowed only for an isolated loopback test deployment';
+  }
+  return null;
+}
+
+export function oidcRedirectUriProblem(s: string): string | null {
+  if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
+  if (/[?#]/.test(s)) return 'must not contain a query or fragment';
+  if (s.includes('\\')) return 'must not contain backslashes';
+  if (!/^https?:\/\/[^/\\]/i.test(s))
+    return 'must start with http:// or https:// followed by a host';
+  let url: URL;
+  try {
+    url = new URL(s);
+  } catch {
+    return 'must be an http(s) URL';
+  }
+  if (url.hostname === '') return 'must name a host';
+  if (url.username !== '' || url.password !== '') return 'must not contain credentials';
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+    return 'plain http is allowed only for an isolated loopback test deployment';
+  }
+  if (url.pathname !== '/auth/oidc/callback') {
+    return 'must have path /auth/oidc/callback';
+  }
+  return null;
+}
 
 function sshOriginProblem(s: string): string | null {
   if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
@@ -386,6 +441,19 @@ const basicAuthSchema = z
   })
   .strict();
 
+const oidcSchema = z
+  .object({
+    issuer: z.string().optional(),
+    clientId: z.string().optional(),
+    clientSecret: z.string().optional(),
+    clientSecretEnv: envNameSchema.optional(),
+    redirectUri: z.string().optional(),
+    allowedEmails: z.array(z.string()).optional(),
+    allowedSubjects: z.array(z.string()).optional(),
+    scopes: z.array(z.string()).optional(),
+  })
+  .strict();
+
 const webhooksSchema = z
   .object({
     secret: z.string().optional(),
@@ -400,6 +468,7 @@ export const rawConfigSchema = z
         host: z.string().min(1).optional(),
         port: z.number().int().min(1).max(65535).optional(),
         basicAuth: basicAuthSchema.optional(),
+        oidc: oidcSchema.optional(),
         publicOrigin: publicOriginSchema.optional(),
       })
       .strict()

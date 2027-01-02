@@ -19,6 +19,13 @@ import {
 } from './preferenceRoutes.js';
 import { packageVersion } from '../version.js';
 import { SESSION_COOKIE, checkBasicAuth, credentialsMatch, sessionToken } from './auth.js';
+import {
+  OIDC_TX_TTL_SECONDS,
+  OidcError,
+  createOidcClient,
+  oidcTxCookie,
+  type OidcClientOptions,
+} from './oidc.js';
 import { checkReleaseAccess } from './releaseAccess.js';
 import { registerReleaseRoutes, releaseRouteError, type ReleaseMount } from './releaseRoutes.js';
 import type { ScopeRuntime } from '../service/scopeRuntime.js';
@@ -44,6 +51,8 @@ export interface BuildAppOptions {
   scopes?: ScopeRuntime;
   /** Startup-owned all-source scheduler; buildApp never starts it implicitly. */
   sweeps?: SweepScheduler;
+  /** Optional OIDC client overrides (for tests injecting fetch, timeout or clock). */
+  oidc?: OidcClientOptions;
 }
 
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -76,7 +85,7 @@ const UI_NOT_BUILT_HTML = `<!doctype html>
  * `web/src/theme.ts`) before the first paint; the body script keeps a shared `#/view/...` link
  * across the login redirect.
  */
-function loginPage(failed: boolean): string {
+function loginPage(failed: boolean, oidcEnabled = false, oidcError?: string): string {
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -178,24 +187,54 @@ function loginPage(failed: boolean): string {
         margin: 0;
         color: var(--error);
       }
+      .sso {
+        display: grid;
+        gap: 10px;
+        width: min(320px, calc(100vw - 32px));
+        margin-top: 12px;
+      }
+      .sso-link {
+        display: grid;
+        place-items: center;
+        height: 36px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--surface);
+        color: var(--fg);
+        font: inherit;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .sso-link:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
     </style>
   </head>
   <body>
-    <form method="post" action="login">
-      <h1>Forge Desk</h1>
-      ${failed ? '<p class="error" role="alert">Wrong user name or password.</p>' : ''}
-      <label for="username">User name</label>
-      <input id="username" name="username" autocomplete="username" required autofocus />
-      <label for="password">Password</label>
-      <input
-        id="password"
-        name="password"
-        type="password"
-        autocomplete="current-password"
-        required
-      />
-      <button type="submit">Log in</button>
-    </form>
+    <main>
+      <form method="post" action="${oidcError !== undefined ? '/login' : 'login'}">
+        <h1>Forge Desk</h1>
+        ${failed ? '<p class="error" role="alert">Wrong user name or password.</p>' : ''}
+        ${oidcError !== undefined ? `<p class="error" role="alert">${oidcError}</p>` : ''}
+        <label for="username">User name</label>
+        <input id="username" name="username" autocomplete="username" required autofocus />
+        <label for="password">Password</label>
+        <input
+          id="password"
+          name="password"
+          type="password"
+          autocomplete="current-password"
+          required
+        />
+        <button type="submit">Log in</button>
+      </form>
+      ${
+        oidcEnabled
+          ? '<div class="sso"><a class="sso-link" href="/auth/oidc/login">Sign in with SSO</a></div>'
+          : ''
+      }
+    </main>
     <script>
       document.forms[0].action += location.hash;
     </script>
@@ -248,10 +287,21 @@ function pathnameOf(url: string): string {
  * URL, so it also works below a sub-path. `X-Forwarded-Proto` is read without trusting the proxy
  * because it can only add `Secure`, which makes the cookie stricter.
  */
-function sessionCookie(request: FastifyRequest, value: string, maxAge: number): string {
+function isSecureRequest(request: FastifyRequest): boolean {
   const forwarded = String(request.headers['x-forwarded-proto'] ?? '').split(',')[0];
-  const secure = request.protocol === 'https' || forwarded?.trim() === 'https';
-  return `${SESSION_COOKIE}=${value}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+  return request.protocol === 'https' || forwarded?.trim() === 'https';
+}
+
+function sessionCookie(
+  request: FastifyRequest,
+  value: string,
+  maxAge: number,
+  cookiePath?: string,
+  forceSecure = false,
+): string {
+  const secure = forceSecure || isSecureRequest(request);
+  const pathAttr = cookiePath !== undefined ? `; Path=${cookiePath}` : '';
+  return `${SESSION_COOKIE}=${value}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${pathAttr}${secure ? '; Secure' : ''}`;
 }
 
 /** True when an If-None-Match header value matches the etag (weak comparison, `*` matches all). */
@@ -304,6 +354,12 @@ export function buildApp(
   const webDir = path.resolve(opts.webDir ?? defaultWebDir());
   const hasWebDir = isDirectory(webDir);
   const basicAuth = config.server.basicAuth;
+  const oidc = config.server.oidc;
+  if (oidc !== null && basicAuth === null) {
+    throw new ConfigError(
+      'server.oidc: the application login (server.basicAuth or FD_BASIC_AUTH) is required when OIDC is enabled',
+    );
+  }
 
   const secrets = config.sources
     .map((s) => s.token)
@@ -330,6 +386,17 @@ export function buildApp(
     // ponytail: sessions live in memory, so a restart logs everyone out; sign cookies with a
     // configured secret if that becomes a nuisance.
     const sessions = new Map<string, { expires: number; csrf: string }>();
+    const oidcClient = oidc !== null ? createOidcClient(oidc, opts.oidc) : null;
+    const createSession = (): string => {
+      const now = Date.now();
+      for (const [token, session] of sessions) {
+        if (session.expires <= now) sessions.delete(token);
+      }
+      const token = randomBytes(32).toString('base64url');
+      const csrf = randomBytes(32).toString('base64url');
+      sessions.set(token, { expires: now + SESSION_TTL_SECONDS * 1000, csrf });
+      return token;
+    };
     const liveSession = (cookie: string | undefined) => {
       const token = sessionToken(cookie);
       const session = token === null ? undefined : sessions.get(token);
@@ -361,6 +428,13 @@ export function buildApp(
       if (opts.scopes && isScopeRefreshPath(request.method, pathname)) return;
       if (opts.sweeps && isSweepLaunchRequest(request.method, pathname)) return;
       if (pathname === '/healthz' || pathname === '/login' || pathname === '/logout') return;
+      if (
+        oidcClient !== null &&
+        request.method === 'GET' &&
+        (pathname === '/auth/oidc/login' || pathname === '/auth/oidc/callback')
+      ) {
+        return;
+      }
       if (webhooks !== null && request.method === 'POST' && WEBHOOK_PATHS.includes(pathname)) {
         return;
       }
@@ -397,7 +471,7 @@ export function buildApp(
         (_request, body, parserDone) => parserDone(null, new URLSearchParams(body as string)),
       );
       scope.get('/login', async (_request, reply) =>
-        reply.type('text/html; charset=utf-8').send(loginPage(false)),
+        reply.type('text/html; charset=utf-8').send(loginPage(false, oidcClient !== null)),
       );
 
       scope.post('/login', async (request, reply) => {
@@ -407,18 +481,68 @@ export function buildApp(
           form.get('password') ?? '',
           basicAuth,
         );
-        if (!ok) return reply.code(401).type('text/html; charset=utf-8').send(loginPage(true));
-        const now = Date.now();
-        for (const [token, session] of sessions) {
-          if (session.expires <= now) sessions.delete(token);
+        if (!ok) {
+          return reply
+            .code(401)
+            .type('text/html; charset=utf-8')
+            .send(loginPage(true, oidcClient !== null));
         }
-        const token = randomBytes(32).toString('base64url');
-        const csrf = randomBytes(32).toString('base64url');
-        sessions.set(token, { expires: now + SESSION_TTL_SECONDS * 1000, csrf });
+        const token = createSession();
         return reply
           .header('Set-Cookie', sessionCookie(request, token, SESSION_TTL_SECONDS))
           .redirect('./', 303);
       });
+
+      if (oidcClient !== null) {
+        const oidcHttps = new URL(oidc!.redirectUri).protocol === 'https:';
+        const isOidcSecure = (request: FastifyRequest): boolean =>
+          oidcHttps || isSecureRequest(request);
+        const oidcFailureMessage = (status: 401 | 502): string =>
+          status === 502
+            ? 'Single sign-on is temporarily unavailable. Please try again or use your local login.'
+            : 'Single sign-on failed or this account is not authorized.';
+
+        scope.get('/auth/oidc/login', async (request, reply) => {
+          reply.header('Cache-Control', 'no-store');
+          try {
+            const { txId, authorizationUrl } = await oidcClient.beginLogin();
+            return reply
+              .header('Set-Cookie', oidcTxCookie(txId, OIDC_TX_TTL_SECONDS, isOidcSecure(request)))
+              .redirect(authorizationUrl, 302);
+          } catch (err) {
+            const status: 401 | 502 = err instanceof OidcError ? err.status : 502;
+            return reply
+              .code(status)
+              .type('text/html; charset=utf-8')
+              .send(loginPage(false, true, oidcFailureMessage(status)));
+          }
+        });
+
+        scope.get('/auth/oidc/callback', async (request, reply) => {
+          reply.header('Cache-Control', 'no-store');
+          const clearTx = oidcTxCookie('', 0, isOidcSecure(request));
+          try {
+            await oidcClient.completeLogin({
+              txCookie: request.headers.cookie,
+              query: (request.query ?? {}) as Record<string, unknown>,
+            });
+            const token = createSession();
+            return reply
+              .header('Set-Cookie', [
+                clearTx,
+                sessionCookie(request, token, SESSION_TTL_SECONDS, '/', oidcHttps),
+              ])
+              .redirect('/', 303);
+          } catch (err) {
+            const status: 401 | 502 = err instanceof OidcError ? err.status : 502;
+            return reply
+              .code(status)
+              .header('Set-Cookie', clearTx)
+              .type('text/html; charset=utf-8')
+              .send(loginPage(false, true, oidcFailureMessage(status)));
+          }
+        });
+      }
 
       scope.post('/logout', async (request, reply) => {
         const token = sessionToken(request.headers.cookie);
