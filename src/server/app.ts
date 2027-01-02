@@ -494,7 +494,7 @@ export function buildApp(
       });
 
       if (oidcClient !== null) {
-        const oidcHttps = oidc!.redirectUri.startsWith('https://');
+        const oidcHttps = new URL(oidc!.redirectUri).protocol === 'https:';
         const isOidcSecure = (request: FastifyRequest): boolean =>
           oidcHttps || isSecureRequest(request);
         const oidcFailureMessage = (status: 401 | 502): string =>

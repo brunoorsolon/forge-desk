@@ -352,9 +352,13 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
       throw new OidcError(502, 'OIDC token response did not include an id_token');
     }
     const obj = body as Record<string, unknown>;
+    const tokenType = typeof obj.token_type === 'string' ? obj.token_type.toLowerCase() : null;
     return {
       idToken: obj.id_token as string,
-      accessToken: isSingleNonEmptyString(obj.access_token) ? obj.access_token : null,
+      accessToken:
+        tokenType === 'bearer' && isSingleNonEmptyString(obj.access_token)
+          ? obj.access_token
+          : null,
     };
   }
 

@@ -186,7 +186,9 @@ export const publicOriginSchema = z.string().refine((s) => publicOriginProblem(s
 export function oidcIssuerProblem(s: string): string | null {
   if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
   if (/[?#]/.test(s)) return 'must not contain a query or fragment';
-  if (!/^https?:\/\//i.test(s)) return 'must start with http:// or https://';
+  if (s.includes('\\')) return 'must not contain backslashes';
+  if (!/^https?:\/\/[^/\\]/i.test(s))
+    return 'must start with http:// or https:// followed by a host';
   let url: URL;
   try {
     url = new URL(s);
@@ -204,7 +206,9 @@ export function oidcIssuerProblem(s: string): string | null {
 export function oidcRedirectUriProblem(s: string): string | null {
   if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
   if (/[?#]/.test(s)) return 'must not contain a query or fragment';
-  if (!/^https?:\/\//i.test(s)) return 'must start with http:// or https://';
+  if (s.includes('\\')) return 'must not contain backslashes';
+  if (!/^https?:\/\/[^/\\]/i.test(s))
+    return 'must start with http:// or https:// followed by a host';
   let url: URL;
   try {
     url = new URL(s);

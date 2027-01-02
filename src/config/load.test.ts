@@ -531,10 +531,42 @@ describe('oidc', () => {
         FD_OIDC_ALLOWED_EMAILS: 'a@b.test',
       }),
     );
-    expect(malformedUrl.message).toContain('FD_OIDC_ISSUER: must start with http:// or https://');
+    expect(malformedUrl.message).toContain(
+      'FD_OIDC_ISSUER: must start with http:// or https:// followed by a host',
+    );
     expect(malformedUrl.message).toContain(
       'FD_OIDC_REDIRECT_URI: must have path /auth/oidc/callback',
     );
+
+    const emptyAuthority = errorOf(() =>
+      parseConfig(MIN, {
+        FD_BASIC_AUTH: 'a:p',
+        FD_OIDC_ISSUER: 'https:///idp.example.test',
+        FD_OIDC_CLIENT_ID: 'fd',
+        FD_OIDC_CLIENT_SECRET: 'sec',
+        FD_OIDC_REDIRECT_URI: 'https:///auth/oidc/callback',
+        FD_OIDC_ALLOWED_EMAILS: 'a@b.test',
+      }),
+    );
+    expect(emptyAuthority.message).toContain(
+      'FD_OIDC_ISSUER: must start with http:// or https:// followed by a host',
+    );
+    expect(emptyAuthority.message).toContain(
+      'FD_OIDC_REDIRECT_URI: must start with http:// or https:// followed by a host',
+    );
+
+    const backslashUrl = errorOf(() =>
+      parseConfig(MIN, {
+        FD_BASIC_AUTH: 'a:p',
+        FD_OIDC_ISSUER: 'https://idp.example.test\\foo',
+        FD_OIDC_CLIENT_ID: 'fd',
+        FD_OIDC_CLIENT_SECRET: 'sec',
+        FD_OIDC_REDIRECT_URI: 'https://desk.example.test\\auth/oidc/callback',
+        FD_OIDC_ALLOWED_EMAILS: 'a@b.test',
+      }),
+    );
+    expect(backslashUrl.message).toContain('FD_OIDC_ISSUER: must not contain backslashes');
+    expect(backslashUrl.message).toContain('FD_OIDC_REDIRECT_URI: must not contain backslashes');
 
     const paddedYaml = parseConfig(
       withServer(`${baseOidcYaml}\n    allowedSubjects: [" sub-1 "]`),

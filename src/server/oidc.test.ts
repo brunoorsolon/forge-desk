@@ -970,10 +970,84 @@ describe('OIDC SSO', () => {
     ).toBe(401);
     expect(infoIdp.state.userinfoFetchCount).toBe(unverifiedCountBefore);
 
-    // Secure transaction cookie: required for HTTPS redirectUri even without X-Forwarded-Proto,
-    // omitted for loopback HTTP without X-Forwarded-Proto.
+    // Secure transaction cookie: required for HTTPS redirectUri (including uppercase scheme)
+    // even without X-Forwarded-Proto, omitted for loopback HTTP without X-Forwarded-Proto.
     const httpsNoHeader = await startOidc(infoApp.app);
     expect(String(httpsNoHeader.loginRes.headers['set-cookie'])).toContain('; Secure');
+    const upperIdp = createMockIdp({
+      idTokenClaims: (nonce) => ({
+        iss: ISSUER,
+        aud: CLIENT_ID,
+        sub: 'user-1',
+        email: 'alice@example.com',
+        email_verified: true,
+        nonce,
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+      }),
+    });
+    const upperApp = await setupApp({
+      idp: upperIdp,
+      oidc: oidcConfig({ redirectUri: 'HTTPS://desk.example.com/auth/oidc/callback' }),
+    });
+    const upperStart = await startOidc(upperApp.app);
+    expect(String(upperStart.loginRes.headers['set-cookie'])).toContain('; Secure');
+    upperIdp.setNonce(upperStart.authUrl!.searchParams.get('nonce')!);
+    const upperCb = await upperApp.app.inject({
+      url: `/auth/oidc/callback?code=c&state=${encodeURIComponent(upperStart.authUrl!.searchParams.get('state')!)}`,
+      headers: { cookie: upperStart.txCookie! },
+    });
+    expect(upperCb.statusCode).toBe(303);
+    for (const setCookie of upperCb.headers['set-cookie'] as string[]) {
+      expect(setCookie).toContain('; Secure');
+    }
+
+    // Token type must be Bearer (case-insensitive) before sending access_token to UserInfo.
+    const tokenTypeIdp = createMockIdp({
+      idTokenClaims: (nonce) => ({
+        iss: ISSUER,
+        aud: CLIENT_ID,
+        sub: 'user-1',
+        nonce,
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+      }),
+    });
+    const tokenTypeApp = await setupApp({
+      idp: tokenTypeIdp,
+      oidc: oidcConfig({ allowedSubjects: [] }),
+    });
+    for (const [label, extra, expectedStatus, expectedInfoReads] of [
+      ['missing token_type', {}, 401, 0],
+      ['unsupported token_type', { token_type: 'DPoP' }, 401, 0],
+      ['lowercase bearer', { token_type: 'bearer' }, 303, 1],
+    ] as const) {
+      tokenTypeIdp.state.userinfoFetchCount = 0;
+      let issuedNonce = '';
+      tokenTypeIdp.state.tokenOverride = () => {
+        const idToken = signJwt(
+          {
+            iss: ISSUER,
+            aud: CLIENT_ID,
+            sub: 'user-1',
+            nonce: issuedNonce,
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 300,
+          },
+          { kid: 'rsa-1', key: rsa.privateKey },
+        );
+        return Response.json({ id_token: idToken, access_token: 'unused', ...extra });
+      };
+      const attempt = await startOidc(tokenTypeApp.app);
+      issuedNonce = attempt.authUrl!.searchParams.get('nonce')!;
+      const res = await tokenTypeApp.app.inject({
+        url: `/auth/oidc/callback?code=c&state=${encodeURIComponent(attempt.authUrl!.searchParams.get('state')!)}`,
+        headers: { cookie: attempt.txCookie! },
+      });
+      expect(res.statusCode, label).toBe(expectedStatus);
+      expect(tokenTypeIdp.state.userinfoFetchCount, label).toBe(expectedInfoReads);
+    }
+
     const localIdp = createMockIdp({ issuer: 'http://127.0.0.1:9000' });
     const localApp = await setupApp({
       idp: localIdp,
