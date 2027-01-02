@@ -297,8 +297,9 @@ function sessionCookie(
   value: string,
   maxAge: number,
   cookiePath?: string,
+  forceSecure = false,
 ): string {
-  const secure = isSecureRequest(request);
+  const secure = forceSecure || isSecureRequest(request);
   const pathAttr = cookiePath !== undefined ? `; Path=${cookiePath}` : '';
   return `${SESSION_COOKIE}=${value}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${pathAttr}${secure ? '; Secure' : ''}`;
 }
@@ -493,6 +494,9 @@ export function buildApp(
       });
 
       if (oidcClient !== null) {
+        const oidcHttps = oidc!.redirectUri.startsWith('https://');
+        const isOidcSecure = (request: FastifyRequest): boolean =>
+          oidcHttps || isSecureRequest(request);
         const oidcFailureMessage = (status: 401 | 502): string =>
           status === 502
             ? 'Single sign-on is temporarily unavailable. Please try again or use your local login.'
@@ -503,10 +507,7 @@ export function buildApp(
           try {
             const { txId, authorizationUrl } = await oidcClient.beginLogin();
             return reply
-              .header(
-                'Set-Cookie',
-                oidcTxCookie(txId, OIDC_TX_TTL_SECONDS, isSecureRequest(request)),
-              )
+              .header('Set-Cookie', oidcTxCookie(txId, OIDC_TX_TTL_SECONDS, isOidcSecure(request)))
               .redirect(authorizationUrl, 302);
           } catch (err) {
             const status: 401 | 502 = err instanceof OidcError ? err.status : 502;
@@ -519,7 +520,7 @@ export function buildApp(
 
         scope.get('/auth/oidc/callback', async (request, reply) => {
           reply.header('Cache-Control', 'no-store');
-          const clearTx = oidcTxCookie('', 0, isSecureRequest(request));
+          const clearTx = oidcTxCookie('', 0, isOidcSecure(request));
           try {
             await oidcClient.completeLogin({
               txCookie: request.headers.cookie,
@@ -529,7 +530,7 @@ export function buildApp(
             return reply
               .header('Set-Cookie', [
                 clearTx,
-                sessionCookie(request, token, SESSION_TTL_SECONDS, '/'),
+                sessionCookie(request, token, SESSION_TTL_SECONDS, '/', oidcHttps),
               ])
               .redirect('/', 303);
           } catch (err) {

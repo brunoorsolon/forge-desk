@@ -378,13 +378,11 @@ function resolveBasicAuth(
 
 const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
 
-function parseOidcList(
-  envRaw: string | undefined,
-  yamlRaw: string[] | undefined,
-  splitter: RegExp,
-): string[] {
-  const raw = envRaw !== undefined ? envRaw.split(splitter) : (yamlRaw ?? []);
-  return raw.map((item) => item.trim()).filter((item) => item !== '');
+function parseOidcEnvList(envRaw: string, splitter: RegExp): string[] {
+  return envRaw
+    .split(splitter)
+    .map((item) => item.trim())
+    .filter((item) => item !== '');
 }
 
 function resolveOidc(
@@ -479,20 +477,28 @@ function resolveOidc(
 
   const emailName =
     allowedEmailsEnv !== undefined ? 'FD_OIDC_ALLOWED_EMAILS' : 'server.oidc.allowedEmails';
-  const emailItems = parseOidcList(allowedEmailsEnv, raw?.allowedEmails, /,/);
+  const emailItems =
+    allowedEmailsEnv !== undefined
+      ? parseOidcEnvList(allowedEmailsEnv, /,/)
+      : (raw?.allowedEmails ?? []);
   const allowedEmails = [...new Set(emailItems.map((e) => e.toLowerCase()))];
   for (const email of allowedEmails) {
-    if (/[\s\x00-\x1f\x7f]/.test(email) || !email.includes('@')) {
+    if (email === '' || /[\s\x00-\x1f\x7f]/.test(email) || !email.includes('@')) {
       errors.push(`${emailName}: invalid email "${email}"`);
     }
   }
 
   const subjectName =
     allowedSubjectsEnv !== undefined ? 'FD_OIDC_ALLOWED_SUBJECTS' : 'server.oidc.allowedSubjects';
-  const subjectItems = parseOidcList(allowedSubjectsEnv, raw?.allowedSubjects, /,/);
+  const subjectItems =
+    allowedSubjectsEnv !== undefined
+      ? parseOidcEnvList(allowedSubjectsEnv, /,/)
+      : (raw?.allowedSubjects ?? []);
   const allowedSubjects = [...new Set(subjectItems)];
   for (const sub of allowedSubjects) {
-    if (/[\x00-\x1f\x7f]/.test(sub)) {
+    if (sub === '') {
+      errors.push(`${subjectName}: subject must not be empty`);
+    } else if (/[\x00-\x1f\x7f]/.test(sub)) {
       errors.push(`${subjectName}: subject must not contain control characters`);
     }
   }
@@ -504,11 +510,15 @@ function resolveOidc(
   const scopesName = scopesEnv !== undefined ? 'FD_OIDC_SCOPES' : 'server.oidc.scopes';
   const hasScopesInput = scopesEnv !== undefined || raw?.scopes !== undefined;
   const scopeItems = hasScopesInput
-    ? parseOidcList(scopesEnv, raw?.scopes, /[\s,]+/)
+    ? scopesEnv !== undefined
+      ? parseOidcEnvList(scopesEnv, /[\s,]+/)
+      : (raw?.scopes ?? [])
     : DEFAULT_OIDC_SCOPES;
   const scopes = [...new Set(scopeItems)];
-  if (scopes.some((s) => /[\s\x00-\x1f\x7f]/.test(s))) {
-    errors.push(`${scopesName}: scopes must not contain whitespace or control characters`);
+  if (scopes.some((s) => s === '' || /[\s\x00-\x1f\x7f]/.test(s))) {
+    errors.push(
+      `${scopesName}: scopes must not contain empty values, whitespace, or control characters`,
+    );
   }
   if (!scopes.includes('openid')) {
     errors.push(`${scopesName}: must include "openid"`);

@@ -103,14 +103,17 @@ function oidcConfig(overrides: Partial<ResolvedOidc> = {}): ResolvedOidc {
 interface MockIdpState {
   issuer?: string;
   jwks: JsonWebKey[];
+  userinfoEndpoint?: string | null;
   discoveryOverride?: () => Response;
   tokenOverride?: (body: URLSearchParams, headers: Headers) => Response | Promise<Response>;
   jwksOverride?: () => Response;
+  userinfoOverride?: (headers: Headers) => Response | Promise<Response>;
   idTokenClaims?: (nonce: string) => Record<string, unknown>;
   idTokenSigner?: (claims: Record<string, unknown>) => string;
   seenTokenRequests: { auth: string | null; body: URLSearchParams }[];
   jwksFetchCount: number;
   discoveryFetchCount: number;
+  userinfoFetchCount: number;
 }
 
 function createMockIdp(initial: Partial<MockIdpState> = {}) {
@@ -119,6 +122,7 @@ function createMockIdp(initial: Partial<MockIdpState> = {}) {
     seenTokenRequests: [],
     jwksFetchCount: 0,
     discoveryFetchCount: 0,
+    userinfoFetchCount: 0,
     ...initial,
   };
   let lastNonce = '';
@@ -129,17 +133,31 @@ function createMockIdp(initial: Partial<MockIdpState> = {}) {
     if (url.endsWith('/.well-known/openid-configuration')) {
       state.discoveryFetchCount += 1;
       if (state.discoveryOverride) return state.discoveryOverride();
+      const userinfoEndpoint =
+        state.userinfoEndpoint === undefined
+          ? `${baseIssuer}/oauth/userinfo`
+          : state.userinfoEndpoint;
       return Response.json({
         issuer: baseIssuer,
         authorization_endpoint: `${baseIssuer}/oauth/authorize`,
         token_endpoint: `${baseIssuer}/oauth/token`,
         jwks_uri: `${baseIssuer}/oauth/jwks`,
+        ...(userinfoEndpoint !== null ? { userinfo_endpoint: userinfoEndpoint } : {}),
       });
     }
     if (url.endsWith('/oauth/jwks')) {
       state.jwksFetchCount += 1;
       if (state.jwksOverride) return state.jwksOverride();
       return Response.json({ keys: state.jwks });
+    }
+    if (url.endsWith('/oauth/userinfo')) {
+      state.userinfoFetchCount += 1;
+      if (state.userinfoOverride) return state.userinfoOverride(new Headers(init?.headers));
+      return Response.json({
+        sub: 'user-1',
+        email: 'Alice@Example.com',
+        email_verified: true,
+      });
     }
     if (url.endsWith('/oauth/token')) {
       const headers = new Headers(init?.headers);
@@ -559,7 +577,7 @@ describe('OIDC SSO', () => {
         jwks: [jwkOf(ec.publicKey, 'ec-1', 'ES256')],
         claims: (nonce) => ({
           iss: `${ISSUER}/application/o/fd/`,
-          aud: [CLIENT_ID, 'other'],
+          aud: [CLIENT_ID],
           azp: CLIENT_ID,
           sub: 'allowed-sub',
           email: 'unlisted@example.com',
@@ -579,6 +597,7 @@ describe('OIDC SSO', () => {
           aud: CLIENT_ID,
           sub: 'allowed-sub',
           nonce,
+          iat: Math.floor(Date.now() / 1000),
           exp: Math.floor(Date.now() / 1000) + 300,
         }),
         signer: (c) => signJwt(c, { alg: 'EdDSA', kid: 'ed-1', key: ed.privateKey }),
@@ -707,13 +726,27 @@ describe('OIDC SSO', () => {
       { name: 'wrong iss', claims: (n) => ({ ...base(n), iss: 'https://evil.example.com' }) },
       { name: 'wrong aud', claims: (n) => ({ ...base(n), aud: 'other-client' }) },
       {
+        name: 'multi-aud untrusted extra audience',
+        claims: (n) => ({ ...base(n), aud: [CLIENT_ID, 'other'], azp: CLIENT_ID }),
+      },
+      {
         name: 'multi-aud wrong azp',
         claims: (n) => ({ ...base(n), aud: [CLIENT_ID, 'other'], azp: 'other' }),
       },
+      {
+        name: 'missing iat',
+        claims: (n) => {
+          const c = base(n);
+          delete (c as { iat?: number }).iat;
+          return c;
+        },
+      },
+      { name: 'non-numeric iat', claims: (n) => ({ ...base(n), iat: String(nowSec) }) },
       { name: 'expired', claims: (n) => ({ ...base(n), iat: nowSec - 600, exp: nowSec - 120 }) },
       { name: 'future nbf', claims: (n) => ({ ...base(n), nbf: nowSec + 600 }) },
       { name: 'missing sub', claims: (n) => ({ ...base(n), sub: '' }) },
       { name: 'disallowed email', claims: (n) => ({ ...base(n), email: 'mallory@example.com' }) },
+      { name: 'padded email', claims: (n) => ({ ...base(n), email: ' alice@example.com ' }) },
       { name: 'unverified email', claims: (n) => ({ ...base(n), email_verified: false }) },
       { name: 'string email_verified', claims: (n) => ({ ...base(n), email_verified: 'true' }) },
     ];
@@ -805,6 +838,7 @@ describe('OIDC SSO', () => {
         email: 'alice@example.com',
         email_verified: true,
         nonce,
+        iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 300,
       }),
     });
@@ -819,6 +853,137 @@ describe('OIDC SSO', () => {
       headers: { cookie: subStart.txCookie! },
     });
     expect(subRes.statusCode).toBe(401);
+
+    // Exact subject match does not trim configured subject whitespace.
+    const paddedSubIdp = createMockIdp({
+      idTokenClaims: (nonce) => ({
+        iss: ISSUER,
+        aud: CLIENT_ID,
+        sub: 'sub-1',
+        nonce,
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+      }),
+    });
+    const paddedSubApp = await setupApp({
+      idp: paddedSubIdp,
+      oidc: oidcConfig({ allowedEmails: [], allowedSubjects: [' sub-1 '] }),
+    });
+    const paddedStart = await startOidc(paddedSubApp.app);
+    paddedSubIdp.setNonce(paddedStart.authUrl!.searchParams.get('nonce')!);
+    expect(
+      (
+        await paddedSubApp.app.inject({
+          url: `/auth/oidc/callback?code=c&state=${encodeURIComponent(paddedStart.authUrl!.searchParams.get('state')!)}`,
+          headers: { cookie: paddedStart.txCookie! },
+        })
+      ).statusCode,
+    ).toBe(401);
+
+    // UserInfo email fallback (e.g. Authelia default) and strict sub/verification checks.
+    const infoIdp = createMockIdp({
+      idTokenClaims: (nonce) => ({
+        iss: ISSUER,
+        aud: CLIENT_ID,
+        sub: 'user-1',
+        nonce,
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+      }),
+      userinfoOverride: (headers) => {
+        expect(headers.get('authorization')).toBe('Bearer unused');
+        return Response.json({ sub: 'user-1', email: 'Alice@Example.com', email_verified: true });
+      },
+    });
+    const infoApp = await setupApp({
+      idp: infoIdp,
+      oidc: oidcConfig({ allowedSubjects: [] }),
+    });
+    const infoOk = await startOidc(infoApp.app);
+    infoIdp.setNonce(infoOk.authUrl!.searchParams.get('nonce')!);
+    expect(
+      (
+        await infoApp.app.inject({
+          url: `/auth/oidc/callback?code=c&state=${encodeURIComponent(infoOk.authUrl!.searchParams.get('state')!)}`,
+          headers: { cookie: infoOk.txCookie! },
+        })
+      ).statusCode,
+    ).toBe(303);
+    expect(infoIdp.state.userinfoFetchCount).toBe(1);
+
+    for (const [label, userinfoOverride, expectedStatus] of [
+      [
+        'sub mismatch',
+        () => Response.json({ sub: 'other', email: 'alice@example.com', email_verified: true }),
+        401,
+      ],
+      [
+        'missing sub',
+        () => Response.json({ email: 'alice@example.com', email_verified: true }),
+        401,
+      ],
+      [
+        'unverified',
+        () => Response.json({ sub: 'user-1', email: 'alice@example.com', email_verified: false }),
+        401,
+      ],
+      [
+        'padded email',
+        () => Response.json({ sub: 'user-1', email: ' alice@example.com ', email_verified: true }),
+        401,
+      ],
+      ['outage', () => new Response('down', { status: 500 }), 502],
+    ] as const) {
+      infoIdp.state.userinfoOverride = userinfoOverride;
+      const attempt = await startOidc(infoApp.app);
+      infoIdp.setNonce(attempt.authUrl!.searchParams.get('nonce')!);
+      const res = await infoApp.app.inject({
+        url: `/auth/oidc/callback?code=c&state=${encodeURIComponent(attempt.authUrl!.searchParams.get('state')!)}`,
+        headers: { cookie: attempt.txCookie! },
+      });
+      expect(res.statusCode, label).toBe(expectedStatus);
+    }
+
+    // Explicit unverified email in ID token is not bypassed via UserInfo.
+    const unverifiedCountBefore = infoIdp.state.userinfoFetchCount;
+    infoIdp.state.userinfoOverride = () =>
+      Response.json({ sub: 'user-1', email: 'alice@example.com', email_verified: true });
+    infoIdp.state.idTokenClaims = (nonce) => ({
+      iss: ISSUER,
+      aud: CLIENT_ID,
+      sub: 'user-1',
+      email: 'alice@example.com',
+      email_verified: false,
+      nonce,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 300,
+    });
+    const noBypass = await startOidc(infoApp.app);
+    infoIdp.setNonce(noBypass.authUrl!.searchParams.get('nonce')!);
+    expect(
+      (
+        await infoApp.app.inject({
+          url: `/auth/oidc/callback?code=c&state=${encodeURIComponent(noBypass.authUrl!.searchParams.get('state')!)}`,
+          headers: { cookie: noBypass.txCookie! },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(infoIdp.state.userinfoFetchCount).toBe(unverifiedCountBefore);
+
+    // Secure transaction cookie: required for HTTPS redirectUri even without X-Forwarded-Proto,
+    // omitted for loopback HTTP without X-Forwarded-Proto.
+    const httpsNoHeader = await startOidc(infoApp.app);
+    expect(String(httpsNoHeader.loginRes.headers['set-cookie'])).toContain('; Secure');
+    const localIdp = createMockIdp({ issuer: 'http://127.0.0.1:9000' });
+    const localApp = await setupApp({
+      idp: localIdp,
+      oidc: oidcConfig({
+        issuer: 'http://127.0.0.1:9000',
+        redirectUri: 'http://127.0.0.1:8080/auth/oidc/callback',
+      }),
+    });
+    const localStart = await startOidc(localApp.app);
+    expect(String(localStart.loginRes.headers['set-cookie'])).not.toContain('Secure');
 
     // Issuer mismatch in discovery fails closed.
     const mismatchIdp = createMockIdp({

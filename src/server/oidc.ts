@@ -33,6 +33,7 @@ export interface OidcDiscovery {
   authorizationEndpoint: string;
   tokenEndpoint: string;
   jwksUri: string;
+  userinfoEndpoint: string | null;
 }
 
 interface PendingTransaction {
@@ -262,7 +263,16 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
     );
     const tokenEndpoint = validateEndpointUrl(doc.token_endpoint, allowLoopbackHttp);
     const jwksUri = validateEndpointUrl(doc.jwks_uri, allowLoopbackHttp);
-    if (authorizationEndpoint === null || tokenEndpoint === null || jwksUri === null) {
+    const userinfoEndpoint =
+      doc.userinfo_endpoint === undefined
+        ? null
+        : validateEndpointUrl(doc.userinfo_endpoint, allowLoopbackHttp);
+    if (
+      authorizationEndpoint === null ||
+      tokenEndpoint === null ||
+      jwksUri === null ||
+      (doc.userinfo_endpoint !== undefined && userinfoEndpoint === null)
+    ) {
       throw new OidcError(502, 'OIDC discovery document is missing valid endpoints');
     }
     const value: OidcDiscovery = {
@@ -270,6 +280,7 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
       authorizationEndpoint,
       tokenEndpoint,
       jwksUri,
+      userinfoEndpoint,
     };
     discoveryCache = { value, expires: current + DISCOVERY_CACHE_TTL_MS };
     return value;
@@ -308,7 +319,7 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
     tokenEndpoint: string,
     code: string,
     codeVerifier: string,
-  ): Promise<string> {
+  ): Promise<{ idToken: string; accessToken: string | null }> {
     const credentials = Buffer.from(
       `${formUrlEncode(config.clientId)}:${formUrlEncode(config.clientSecret)}`,
       'utf8',
@@ -340,14 +351,47 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
     ) {
       throw new OidcError(502, 'OIDC token response did not include an id_token');
     }
-    return (body as Record<string, unknown>).id_token as string;
+    const obj = body as Record<string, unknown>;
+    return {
+      idToken: obj.id_token as string,
+      accessToken: isSingleNonEmptyString(obj.access_token) ? obj.access_token : null,
+    };
+  }
+
+  async function fetchUserInfo(
+    userinfoEndpoint: string,
+    accessToken: string,
+    expectedSub: string,
+  ): Promise<{ email: string | null; emailVerified: boolean }> {
+    const body = await fetchJson(
+      userinfoEndpoint,
+      {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          accept: 'application/json',
+        },
+      },
+      'UserInfo',
+    );
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      throw new OidcError(502, 'OIDC UserInfo response must be a JSON object');
+    }
+    const info = body as Record<string, unknown>;
+    if (info.sub !== expectedSub) {
+      throw new OidcError(401, 'OIDC UserInfo subject mismatch');
+    }
+    const email = isSingleNonEmptyString(info.email) ? info.email.toLowerCase() : null;
+    return { email, emailVerified: info.email_verified === true };
   }
 
   async function verifyIdToken(
     idToken: string,
-    jwksUri: string,
+    discovery: OidcDiscovery,
     expectedNonce: string,
+    accessToken: string | null,
   ): Promise<OidcIdentity> {
+    const { jwksUri } = discovery;
     const parts = idToken.split('.');
     if (parts.length !== 3 || parts.some((p) => p === '' || !BASE64URL_RE.test(p))) {
       throw new OidcError(401, 'OIDC ID token is malformed');
@@ -399,14 +443,9 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
     const aud = claims.aud;
     const audValid =
       aud === config.clientId ||
-      (Array.isArray(aud) &&
-        aud.every((entry) => typeof entry === 'string') &&
-        aud.includes(config.clientId));
+      (Array.isArray(aud) && aud.length === 1 && aud[0] === config.clientId);
     if (!audValid) {
       throw new OidcError(401, 'OIDC ID token audience mismatch');
-    }
-    if (Array.isArray(aud) && aud.length > 1 && claims.azp !== config.clientId) {
-      throw new OidcError(401, 'OIDC ID token authorized party mismatch');
     }
     if (claims.azp !== undefined && claims.azp !== config.clientId) {
       throw new OidcError(401, 'OIDC ID token authorized party mismatch');
@@ -420,17 +459,15 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
     ) {
       throw new OidcError(401, 'OIDC ID token has expired');
     }
-    if (claims.iat !== undefined) {
-      if (
-        typeof claims.iat !== 'number' ||
-        !Number.isFinite(claims.iat) ||
-        claims.iat > nowSeconds + CLOCK_SKEW_SECONDS
-      ) {
-        throw new OidcError(401, 'OIDC ID token issued-at claim is invalid');
-      }
-      if (claims.exp <= claims.iat) {
-        throw new OidcError(401, 'OIDC ID token expiry precedes issued-at');
-      }
+    if (
+      typeof claims.iat !== 'number' ||
+      !Number.isFinite(claims.iat) ||
+      claims.iat > nowSeconds + CLOCK_SKEW_SECONDS
+    ) {
+      throw new OidcError(401, 'OIDC ID token issued-at claim is invalid');
+    }
+    if (claims.exp <= claims.iat) {
+      throw new OidcError(401, 'OIDC ID token expiry precedes issued-at');
     }
     if (
       claims.nbf !== undefined &&
@@ -448,13 +485,23 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
     }
 
     const sub = claims.sub;
-    const email =
-      typeof claims.email === 'string' && claims.email.trim() !== ''
-        ? claims.email.trim().toLowerCase()
-        : null;
+    let email = isSingleNonEmptyString(claims.email) ? claims.email.toLowerCase() : null;
+    let emailVerified = claims.email_verified === true;
     const subjectAllowed = config.allowedSubjects.includes(sub);
-    const emailAllowed =
-      claims.email_verified === true && email !== null && config.allowedEmails.includes(email);
+    let emailAllowed = emailVerified && email !== null && config.allowedEmails.includes(email);
+    if (
+      !subjectAllowed &&
+      !emailAllowed &&
+      config.allowedEmails.length > 0 &&
+      claims.email === undefined &&
+      discovery.userinfoEndpoint !== null &&
+      accessToken !== null
+    ) {
+      const info = await fetchUserInfo(discovery.userinfoEndpoint, accessToken, sub);
+      email = info.email;
+      emailVerified = info.emailVerified;
+      emailAllowed = emailVerified && email !== null && config.allowedEmails.includes(email);
+    }
     if (!subjectAllowed && !emailAllowed) {
       throw new OidcError(401, 'OIDC account is not authorized');
     }
@@ -518,8 +565,12 @@ export function createOidcClient(config: ResolvedOidc, opts: OidcClientOptions =
         throw new OidcError(401, 'OIDC state mismatch');
       }
       const discovery = await getDiscovery();
-      const idToken = await exchangeCode(discovery.tokenEndpoint, code, tx.codeVerifier);
-      return verifyIdToken(idToken, discovery.jwksUri, tx.nonce);
+      const { idToken, accessToken } = await exchangeCode(
+        discovery.tokenEndpoint,
+        code,
+        tx.codeVerifier,
+      );
+      return verifyIdToken(idToken, discovery, tx.nonce, accessToken);
     },
   };
 }

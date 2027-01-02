@@ -520,6 +520,37 @@ describe('oidc', () => {
       parseConfig(withServer(`${baseOidcYaml}\n    extra: true`), { PW: 'pw', OIDC_SECRET: 'sec' }),
     );
     expect(badKey.message).toContain('extra');
+
+    const malformedUrl = errorOf(() =>
+      parseConfig(MIN, {
+        FD_BASIC_AUTH: 'a:p',
+        FD_OIDC_ISSUER: 'https:idp.example.test',
+        FD_OIDC_CLIENT_ID: 'fd',
+        FD_OIDC_CLIENT_SECRET: 'sec',
+        FD_OIDC_REDIRECT_URI: 'https://desk.example.test/prefix/auth/oidc/callback',
+        FD_OIDC_ALLOWED_EMAILS: 'a@b.test',
+      }),
+    );
+    expect(malformedUrl.message).toContain('FD_OIDC_ISSUER: must start with http:// or https://');
+    expect(malformedUrl.message).toContain(
+      'FD_OIDC_REDIRECT_URI: must have path /auth/oidc/callback',
+    );
+
+    const paddedYaml = parseConfig(
+      withServer(`${baseOidcYaml}\n    allowedSubjects: [" sub-1 "]`),
+      { PW: 'pw', OIDC_SECRET: 'sec' },
+    );
+    expect(paddedYaml.server.oidc?.allowedSubjects).toEqual([' sub-1 ']);
+
+    const paddedEmail = errorOf(() =>
+      parseConfig(
+        withServer(
+          baseOidcYaml.replace('Operator@Example.com, operator@example.com', '" a@b.test "'),
+        ),
+        { PW: 'pw', OIDC_SECRET: 'sec' },
+      ),
+    );
+    expect(paddedEmail.message).toContain('server.oidc.allowedEmails: invalid email');
   });
 });
 

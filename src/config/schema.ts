@@ -186,13 +186,14 @@ export const publicOriginSchema = z.string().refine((s) => publicOriginProblem(s
 export function oidcIssuerProblem(s: string): string | null {
   if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
   if (/[?#]/.test(s)) return 'must not contain a query or fragment';
+  if (!/^https?:\/\//i.test(s)) return 'must start with http:// or https://';
   let url: URL;
   try {
     url = new URL(s);
   } catch {
     return 'must be an http(s) URL';
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return 'must use http:// or https://';
+  if (url.hostname === '') return 'must name a host';
   if (url.username !== '' || url.password !== '') return 'must not contain credentials';
   if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
     return 'plain http is allowed only for an isolated loopback test deployment';
@@ -203,19 +204,20 @@ export function oidcIssuerProblem(s: string): string | null {
 export function oidcRedirectUriProblem(s: string): string | null {
   if (!printable(s) || /\s/.test(s)) return 'must not contain whitespace or control characters';
   if (/[?#]/.test(s)) return 'must not contain a query or fragment';
+  if (!/^https?:\/\//i.test(s)) return 'must start with http:// or https://';
   let url: URL;
   try {
     url = new URL(s);
   } catch {
     return 'must be an http(s) URL';
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return 'must use http:// or https://';
+  if (url.hostname === '') return 'must name a host';
   if (url.username !== '' || url.password !== '') return 'must not contain credentials';
   if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
     return 'plain http is allowed only for an isolated loopback test deployment';
   }
-  if (!url.pathname.endsWith('/auth/oidc/callback')) {
-    return 'must end with /auth/oidc/callback';
+  if (url.pathname !== '/auth/oidc/callback') {
+    return 'must have path /auth/oidc/callback';
   }
   return null;
 }
